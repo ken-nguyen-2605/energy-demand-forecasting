@@ -46,6 +46,16 @@ def timed(fn):
 # "price actual" comes from REE and is the only value column with correct dates.
 CORRECTLY_DATED_COLS = ("time", "price actual")
 
+_LOCAL_TZ = "Europe/Madrid"
+_HOLIDAY_YEARS = range(2014, 2020)
+_FIXED_HOLIDAYS = ["01-01", "01-06", "05-01", "08-15", "10-12", "11-01", "12-06", "12-08", "12-25"]
+_EASTER_SUNDAYS = pd.to_datetime(
+    ["2014-04-20", "2015-04-05", "2016-03-27", "2017-04-16", "2018-04-01", "2019-04-21"]
+)
+_SPAIN_HOLIDAYS = pd.to_datetime(
+    [f"{y}-{md}" for y in _HOLIDAY_YEARS for md in _FIXED_HOLIDAYS]
+).union(_EASTER_SUNDAYS - pd.Timedelta(days=2))
+
 
 @timed
 def fix_day_month_swap(df: pd.DataFrame) -> pd.DataFrame:
@@ -219,6 +229,99 @@ def plot_eda_four_panel(df: pd.DataFrame, out_path: Path) -> None:
     print(f"Saved 4-panel EDA figure to {out_path}")
 
 
+@timed
+def plot_eda_temporal_patterns(df: pd.DataFrame, out_path: Path) -> None:
+    """Generate and save the 2-panel temporal EDA figure (diurnal load & ACF)."""
+    local = df["time"].dt.tz_convert(_LOCAL_TZ)
+    local_date = local.dt.tz_localize(None).dt.normalize()
+    dow = local.dt.day_of_week
+    is_hol = local_date.isin(_SPAIN_HOLIDAYS)
+
+    tmp = pd.DataFrame(
+        {
+            "load": df["total load actual"].to_numpy(),
+            "local_hour": local.dt.hour.to_numpy(),
+            "day_type": np.where(
+                is_hol,
+                "National holiday",
+                np.where(dow == 6, "Sunday", np.where(dow == 5, "Saturday", "Weekday (Mon-Fri)")),
+            ),
+        }
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.5))
+
+    # 1. Mean diurnal load profile by day type
+    styles = [
+        ("Weekday (Mon-Fri)", "#1f77b4", "-", "o"),
+        ("Saturday", "#ff7f0e", "--", "s"),
+        ("Sunday", "#2ca02c", "-.", "^"),
+        ("National holiday", "#d62728", ":", "D"),
+    ]
+    ax1 = axes[0]
+    for label, color, ls, marker in styles:
+        sub = tmp[tmp["day_type"] == label]
+        hourly = sub.groupby("local_hour")["load"].mean()
+        mean_val = sub["load"].mean()
+        ax1.plot(
+            hourly.index,
+            hourly.values,
+            label=f"{label} (mean {mean_val:,.0f} MW)",
+            color=color,
+            linestyle=ls,
+            marker=marker,
+            markersize=3.5,
+            linewidth=1.8,
+        )
+    ax1.set_title("1. Mean Diurnal Load Profile by Day Type", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("Local hour (Europe/Madrid)")
+    ax1.set_ylabel("Mean load (MW)")
+    ax1.set_xticks(range(0, 24, 3))
+    ax1.grid(True, alpha=0.3)
+    ax1.legend(fontsize=8.5, loc="lower right", frameon=True)
+
+    # 2. Load autocorrelation function (lags 1-168 h)
+    ax2 = axes[1]
+    lags = np.arange(1, 169)
+    y = df["total load actual"]
+    acf_vals = np.array([y.autocorr(lag=int(k)) for k in lags])
+
+    ax2.axvspan(1, 23.5, color="gray", alpha=0.15, label="Unavailable for h=24 (1-23 h)")
+    ax2.axvline(24, color="gray", linestyle="--", linewidth=0.9)
+    ax2.plot(lags, acf_vals, color="#1f77b4", linewidth=1.6, label="Pearson ACF")
+
+    points = [
+        (1, f"Lag 1h ({acf_vals[0]:.3f})", "#4c72b0", (12, 0.025)),
+        (24, f"Lag 24h ({acf_vals[23]:.3f})", "#d62728", (12, -0.06)),
+        (168, f"Lag 168h ({acf_vals[167]:.3f})", "#d62728", (-62, 0.055)),
+    ]
+    for lag_k, label_txt, pt_color, offset in points:
+        val = acf_vals[lag_k - 1]
+        ax2.scatter([lag_k], [val], color=pt_color, zorder=5, s=45)
+        ax2.annotate(
+            label_txt,
+            xy=(lag_k, val),
+            xytext=(lag_k + offset[0], val + offset[1]),
+            arrowprops=dict(arrowstyle="->", color=pt_color, lw=1.0),
+            fontsize=8.5,
+            fontweight="bold",
+            color=pt_color,
+        )
+
+    ax2.set_title("2. Load Autocorrelation Function (Lags 1-168 h)", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Lag (hours)")
+    ax2.set_ylabel("Autocorrelation")
+    ax2.set_xticks([1, 24, 48, 72, 96, 120, 144, 168])
+    ax2.set_ylim(0.4, 1.03)
+    ax2.grid(True, alpha=0.3)
+    ax2.legend(fontsize=8.5, loc="lower right", frameon=True)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    print(f"Saved temporal EDA figure to {out_path}")
+
+
 def main() -> None:
     cfg = PipelineConfig()
     _rng = np.random.default_rng(cfg.seed)
@@ -248,8 +351,9 @@ def main() -> None:
     print(f"Unmatched rows after left join: {merged['temp_mean'].isna().sum()}")
     print(f"Merged shape: {merged.shape}")
 
-    # Generate 4-panel Seaborn EDA figure
+    # Generate 4-panel Seaborn EDA figure and 2-panel temporal EDA figure
     plot_eda_four_panel(merged, cfg.plot_dir / "eda_4panel.png")
+    plot_eda_temporal_patterns(merged, cfg.plot_dir / "eda_temporal_patterns.png")
 
     # Chronological Train / Val / Test split (70% / 15% / 15%)
     train_df = merged.iloc[:train_end]
