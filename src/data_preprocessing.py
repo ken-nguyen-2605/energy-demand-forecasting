@@ -93,7 +93,6 @@ def clean_energy(df: pd.DataFrame) -> pd.DataFrame:
         .sort_values("time")
         .reset_index(drop=True)
         .ffill()
-        .bfill()
         .assign(
             hour=lambda d: d["time"].dt.hour,
             month=lambda d: d["time"].dt.month,
@@ -107,8 +106,11 @@ def clean_energy(df: pd.DataFrame) -> pd.DataFrame:
 
 
 @timed
-def clean_and_aggregate_weather(df: pd.DataFrame) -> pd.DataFrame:
-    """Clean 5-city weather data, compute city temperature deviation, and aggregate hourly."""
+def clean_and_aggregate_weather(df: pd.DataFrame, train_end_time: pd.Timestamp) -> pd.DataFrame:
+    """Clean 5-city weather data, compute city temperature deviation, and aggregate hourly.
+
+    City mean temperatures use only rows up to ``train_end_time``.
+    """
     w = (
         df.assign(
             time=lambda d: pd.to_datetime(d["dt_iso"], utc=True),
@@ -119,7 +121,8 @@ def clean_and_aggregate_weather(df: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     # 5 cities x 35,064 hours = 175,320 rows (3,076 duplicate keys removed)
-    assert len(w) == 35064 * 5, f"Expected 175320 rows, got {len(w)}"
+    expected_rows = w["time"].nunique() * w["city_name"].nunique()
+    assert len(w) == expected_rows, f"Expected {expected_rows} rows, got {len(w)}"
 
     # Mask impossible sensor readings using parenthesized boolean masks and .loc[mask, col]
     bad_pressure = (w["pressure"] < 900) | (w["pressure"] > 1080)
@@ -129,14 +132,13 @@ def clean_and_aggregate_weather(df: pd.DataFrame) -> pd.DataFrame:
     w.loc[bad_wind, "wind_speed"] = np.nan
 
     # Forward-fill within each city
-    w[["pressure", "wind_speed"]] = (
-        w.groupby("city_name", observed=True)[["pressure", "wind_speed"]].ffill().bfill()
-    )
+    w[["pressure", "wind_speed"]] = w.groupby("city_name", observed=True)[["pressure", "wind_speed"]].ffill()
+    assert w[["pressure", "wind_speed"]].notna().all().all(), "NaNs remain in weather after forward-fill!"
 
-    # Compute per-row city temperature deviation via transform
-    w["temp_dev_from_city_mean"] = (
-        w["temp"] - w.groupby("city_name", observed=True)["temp"].transform("mean")
-    )
+    # City temperature deviation from the training-period mean of each city
+    is_train = w["time"] <= train_end_time
+    city_mean = w.loc[is_train].groupby("city_name", observed=True)["temp"].mean().to_dict()
+    w["temp_dev_from_city_mean"] = w["temp"] - w["city_name"].astype(str).map(city_mean)
 
     # Collapse 5 cities into 1 national hourly lookup row via agg
     weather_hourly = w.groupby("time", as_index=False).agg(
@@ -228,13 +230,21 @@ def main() -> None:
     print(f"Raw shapes -> energy: {energy_raw.shape}, weather: {weather_raw.shape}")
 
     energy = clean_energy(fix_day_month_swap(energy_raw))
-    weather_hourly = clean_and_aggregate_weather(weather_raw)
+
+    # Split positions are fixed before any statistic is computed
+    n = len(energy)
+    train_end = int(n * cfg.train_ratio)
+    val_end = int(n * (cfg.train_ratio + cfg.val_ratio))
+    train_end_time = energy["time"].iloc[train_end - 1]
+
+    weather_hourly = clean_and_aggregate_weather(weather_raw, train_end_time)
 
     # Validate 1-to-1 left join contract
     assert weather_hourly["time"].is_unique, "Lookup key time is not unique!"
     before = len(energy)
     merged = energy.merge(weather_hourly, on="time", how="left", validate="one_to_one")
     assert len(merged) == before, f"Merge changed row count: {before} -> {len(merged)}"
+    assert merged["temp_mean"].notna().all(), "Some hours have no weather!"
     print(f"Unmatched rows after left join: {merged['temp_mean'].isna().sum()}")
     print(f"Merged shape: {merged.shape}")
 
@@ -242,10 +252,6 @@ def main() -> None:
     plot_eda_four_panel(merged, cfg.plot_dir / "eda_4panel.png")
 
     # Chronological Train / Val / Test split (70% / 15% / 15%)
-    n = len(merged)
-    train_end = int(n * cfg.train_ratio)
-    val_end = int(n * (cfg.train_ratio + cfg.val_ratio))
-
     train_df = merged.iloc[:train_end]
     val_df = merged.iloc[train_end:val_end]
     test_df = merged.iloc[val_end:]
@@ -259,14 +265,13 @@ def main() -> None:
         split_df.to_csv(cfg.out_dir / f"{name}.csv", index=False)
         print(f"Saved {name}: {split_df.shape} ({split_df['time'].min()} -> {split_df['time'].max()})")
 
-    # Read narrow feature subset from Parquet, standardize using train statistics, and cast to float32
+    # Read narrow feature subset from Parquet, standardize using train statistics, and cast to float32.
+    # Generation of the target hour is left out because it is not known when the forecast is made.
     feature_cols = [
         "temp_mean",
         "pressure_mean",
         "humidity_mean",
         "wind_speed_mean",
-        "generation solar",
-        "generation wind onshore",
     ]
     X_train_raw = pd.read_parquet(cfg.out_dir / "train.parquet", columns=feature_cols).to_numpy()
     X_val_raw = pd.read_parquet(cfg.out_dir / "val.parquet", columns=feature_cols).to_numpy()
