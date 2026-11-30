@@ -10,7 +10,7 @@ File Kaggle `energy_dataset.csv` bị đảo ngày và tháng ở các ngày 1�
 uv run python src/data_preprocessing.py
 ```
 
-Không dùng `src/eda.ipynb` để tạo splits: notebook vẫn đọc CSV gốc chưa sửa và sẽ ghi đè `data/splits`.
+`src/eda.ipynb` nay cũng sửa lỗi đảo ngày/tháng và tạo ra splits giống hệt script.
 
 ## Lấy dữ liệu và đặc trưng
 
